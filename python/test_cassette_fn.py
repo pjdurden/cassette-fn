@@ -563,6 +563,81 @@ class CassetteFnTestCase(unittest.TestCase):
         self.assertEqual(entry["args"], [1, 2])
         self.assertEqual(entry["kwargs"], {"extra": "unchanged-value"})
 
+    # 26. a result that cannot be written as JSON fails at the call, is not
+    # recorded as an exception, and leaves an existing cassette untouched.
+    def test_unserializable_result_does_not_poison_the_cassette(self) -> None:
+        t = tape(dir=self.tmp_dir, name="poison", mode="record")
+        wrapped = t.wrap(lambda x: x)
+        wrapped("ok")
+        t.save()
+        with self.assertRaisesRegex(CassetteError, "cannot be stored as JSON"):
+            t.wrap(lambda x: object())("bad")
+        t.save()
+        self.assertEqual((t.stats().recorded, t.stats().misses), (1, 2))
+        self.assertEqual(tape(dir=self.tmp_dir, name="poison").wrap(lambda x: None)("ok"), "ok")
+        self.assertEqual(os.listdir(self.tmp_dir), ["poison.json"])
+
+    # 27. overlapping identical calls replay in call order.
+    def test_threaded_identical_calls_replay_in_call_order(self) -> None:
+        t = tape(dir=self.tmp_dir, name="threads", mode="record")
+        first_started, second_done = threading.Event(), threading.Event()
+        counter = iter(range(2))
+
+        def fn(_prompt: str) -> int:
+            i = next(counter)
+            if i == 0:
+                first_started.set()
+                second_done.wait(5)
+            return i
+
+        wrapped = t.wrap(fn)
+        thread = threading.Thread(target=wrapped, args=("q",))
+        thread.start()
+        first_started.wait(5)
+        self.assertEqual(wrapped("q"), 1)
+        second_done.set()
+        thread.join()
+        t.save()
+
+        replayed = tape(dir=self.tmp_dir, name="threads", mode="replay").wrap(fn)
+        self.assertEqual([replayed("q"), replayed("q")], [0, 1])
+
+    # 28. fn may mutate its arguments; the entry must still match its key.
+    def test_stored_args_are_the_ones_the_key_was_computed_from(self) -> None:
+        t = tape(dir=self.tmp_dir, name="mutate", mode="record")
+        t.wrap(lambda messages: messages.append("added"))(["first"])
+        t.save()
+        with open(os.path.join(self.tmp_dir, "mutate.json"), encoding="utf-8") as f:
+            entry = next(iter(json.load(f)["entries"].values()))[0]
+        self.assertEqual(entry["args"], [["first"]])
+
+    # 29. async functions are refused up front rather than recorded as errors.
+    def test_async_function_is_rejected_by_wrap(self) -> None:
+        async def fn() -> None: ...
+
+        with self.assertRaisesRegex(TypeError, "async"):
+            tape(dir=self.tmp_dir, name="async1", mode="record").wrap(fn)
+        self.assertIs(type(tape(dir=self.tmp_dir, mode="off").wrap(fn)), type(lambda: None))
+
+    # 30. lone surrogates hash as in JavaScript and survive a round trip.
+    def test_lone_surrogates_round_trip(self) -> None:
+        t = tape(dir=self.tmp_dir, name="surrogate", mode="record")
+        t.wrap(lambda s: s)("a\ud83d")
+        # node: sha256(JSON.stringify(["a\ud83d"])).slice(0, 16)
+        self.assertEqual(t.keys(), ["a9fa34ad69bd7086"])
+        t.save()
+        self.assertEqual(tape(dir=self.tmp_dir, name="surrogate").wrap(lambda s: s)("a\ud83d"), "a\ud83d")
+
+    # 31. an interrupted call is not an outcome worth replaying.
+    def test_keyboard_interrupt_is_not_recorded(self) -> None:
+        def fn() -> None:
+            raise KeyboardInterrupt
+
+        t = tape(dir=self.tmp_dir, name="interrupt", mode="record")
+        with self.assertRaises(KeyboardInterrupt):
+            t.wrap(fn)()
+        self.assertEqual(t.keys(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

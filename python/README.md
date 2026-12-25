@@ -128,16 +128,21 @@ since essentially every real LLM SDK call is keyword-based. Each call:
    not the raw arguments the caller passed in.** The `"kwargs"` key is omitted
    entirely when the normalized kwargs are empty, so a purely positional call, or one
    whose kwargs were fully stripped by `normalize`, produces the same entry shape as
-   the JavaScript version's cassettes. `args`, `kwargs`, and `result` are all
-   deep-copied at record time, so mutating the caller's argument objects (including a
-   `messages=[...]` list) after the call, or the returned result, can never corrupt
-   the cassette.
+   the JavaScript version's cassettes. `args` and `kwargs` are copied before the call
+   and `result` right after it, so mutating the caller's argument objects (including a
+   `messages=[...]` list) during or after the call, or the returned result, can never
+   corrupt the cassette. Calls are stored in the order they were started, so identical
+   calls from several threads replay in the order you made them. A result that is not
+   JSON-serializable (an SDK's response object, for instance) raises `CassetteError`
+   and is not recorded: wrap a function that returns plain data.
 4. In `"off"` mode: calls `fn(*args, **kwargs)` directly, no key is computed, nothing
    is recorded.
 
 ### `Tape.save() -> None`
 
-Writes the cassette to disk, creating `dir` recursively if needed. No-op in
+Writes the cassette to disk, creating `dir` recursively if needed. The file is
+replaced atomically, so a failed or concurrent save cannot leave a half-written
+cassette. Calls still running in other threads are left out. No-op in
 `"replay"` and `"off"` mode.
 
 ### `Tape.stats() -> Stats`
@@ -219,9 +224,14 @@ Both were verified by hand, not just read from the code: a cassette recorded wit
 real JavaScript implementation for a plain ASCII call was replayed successfully with
 this Python implementation, and separately a cassette recorded for a call containing
 accented Latin characters, a punctuation dash, CJK text, and an emoji was also
-replayed successfully, in both cases a hit (not a miss), confirming the two
-implementations produce identical keys for identical arguments, ASCII or not. The
-same construction extends naturally to keyword arguments; see `Tape.wrap` above.
+replayed successfully, in both cases a hit (not a miss). The same construction extends
+to keyword arguments; see `Tape.wrap` above.
+
+Numbers are the exception. JavaScript has a single number type, so it writes `1.0` as
+`1` and `NaN` as `null`, where Python writes `1.0` and `NaN`. A positional call holding
+a whole-number float (`temperature=0.0` inside a dict, say) therefore gets a different
+key in each implementation. Pass `0` rather than `0.0`, or convert it in `normalize`,
+if you share cassettes between the two.
 
 `normalize` runs once per call, on the raw `(args, kwargs)`, and its output,
 `(normalized_args, normalized_kwargs)`, is used for both the lookup key and what gets
@@ -231,8 +241,8 @@ value (a real client, a real API key) to do its job. This means `normalize` is n
 just a hashing convenience: it is the mechanism for keeping a secret out of a
 committed cassette (strip or mask it in `normalize` and it never reaches disk), and
 for wrapping a call that takes a non-serializable argument at all (an SDK client
-object, a file handle, a thread lock all fail `copy.deepcopy`; replace one with a
-serializable placeholder in `normalize` and the raw value is never copied). Because
+object, a file handle, a thread lock cannot be written as JSON; replace one with a
+serializable placeholder in `normalize` and the raw value is never serialized). Because
 this is security-relevant, do not just trust that `normalize` works: read the saved
 cassette file, as suggested under Usage above.
 

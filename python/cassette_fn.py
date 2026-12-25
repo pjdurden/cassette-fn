@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import os
+import re
+import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -42,6 +46,34 @@ class CassetteError(RuntimeError):
 
 def _identity(args: List[Any], kwargs: Dict[str, Any]) -> Tuple[Any, Any]:
     return args, kwargs
+
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _to_json(value: Any, **kwargs: Any) -> str:
+    """json.dumps without ASCII escaping, except for lone surrogates.
+
+    Those cannot be encoded as UTF-8 at all, and JSON.stringify escapes them the
+    same way.
+    """
+    text = json.dumps(value, ensure_ascii=False, **kwargs)
+    return _SURROGATE.sub(lambda m: "\\u%04x" % ord(m.group()), text)
+
+
+def _write_atomic(path: str, text: str) -> None:
+    """Write via a temp file and rename, so an interrupted or concurrent save can
+    never leave a half-written cassette for the next 'auto' run to trip over."""
+    target = os.path.realpath(path)  # write through a symlink, do not replace it
+    directory = os.path.dirname(target)
+    # mkdtemp rather than mkstemp: the file inside gets normal umask permissions.
+    with tempfile.TemporaryDirectory(prefix=".cassette-fn-", dir=directory) as tmp_dir:
+        tmp = os.path.join(tmp_dir, "cassette.json")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        if os.path.exists(target):
+            os.chmod(tmp, os.stat(target).st_mode & 0o777)
+        os.replace(tmp, target)
 
 
 def _compute_key(normalized_args: Any, normalized_kwargs: Any) -> str:
@@ -76,7 +108,7 @@ def _compute_key(normalized_args: Any, normalized_kwargs: Any) -> str:
         payload: Any = [normalized_args, sorted_kwargs]
     else:
         payload = normalized_args
-    serialized = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    serialized = _to_json(payload, separators=(",", ":"))
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
     return digest[:16]
 
@@ -177,6 +209,12 @@ class Tape:
         # stays a pure recording.
         self._replay_cursor: Dict[str, int] = {}
 
+        # Entries whose call is still running, by id(). Each call reserves its slot
+        # when it starts, so identical calls that overlap in different threads
+        # replay in call order, not in completion order.
+        self._pending: Dict[int, Dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
         self._hits = 0
         self._misses = 0
         self._recorded = 0
@@ -201,8 +239,14 @@ class Tape:
         token) out of a cassette file, and also what makes it possible to
         wrap a call that takes a non-serializable argument at all: strip or
         replace that argument in ``normalize`` and the raw, non-serializable
-        value never reaches ``copy.deepcopy``.
+        value never has to be serialized.
         """
+        if self._resolved_mode != "off" and (
+            inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn)
+        ):
+            raise TypeError(
+                "cassette-fn: async functions are not supported, wrap a synchronous callable"
+            )
 
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             if self._resolved_mode == "off":
@@ -214,18 +258,19 @@ class Tape:
             if self._resolved_mode == "replay":
                 entry_list = self._entries.get(key)
                 if not entry_list:
-                    self._misses += 1
+                    with self._lock:
+                        self._misses += 1
                     raise CassetteError(
                         'cassette-fn: no recording found for key "{}" in cassette "{}"'.format(
                             key, self._cassette_path
                         )
                     )
-                consumed = self._replay_cursor.get(key, 0)
-                index = min(consumed, len(entry_list) - 1)
-                self._replay_cursor[key] = consumed + 1
-                self._hits += 1
+                with self._lock:
+                    consumed = self._replay_cursor.get(key, 0)
+                    self._replay_cursor[key] = consumed + 1
+                    self._hits += 1
 
-                entry = entry_list[index]
+                entry = entry_list[min(consumed, len(entry_list) - 1)]
                 if "error" in entry:
                     error_info = entry["error"] or {}
                     err = RuntimeError(error_info.get("message"))
@@ -234,45 +279,75 @@ class Tape:
                 return copy.deepcopy(entry.get("result"))
 
             # self._resolved_mode == "record"
-            if key not in self._entries:
-                self._entries[key] = []
+            # Snapshot the call before running fn: fn may mutate its arguments, and
+            # the entry must match the key it is filed under.
+            new_entry: Dict[str, Any] = {"args": json.loads(_to_json(normalized_args))}
+            if normalized_kwargs:
+                new_entry["kwargs"] = json.loads(_to_json(normalized_kwargs))
+            with self._lock:
+                self._entries.setdefault(key, []).append(new_entry)
+                self._pending[id(new_entry)] = new_entry
+
             try:
                 result = fn(*args, **kwargs)
-                new_entry: Dict[str, Any] = {"args": copy.deepcopy(normalized_args)}
-                if normalized_kwargs:
-                    new_entry["kwargs"] = copy.deepcopy(normalized_kwargs)
-                new_entry["result"] = copy.deepcopy(result)
-                self._entries[key].append(new_entry)
-                self._recorded += 1
-                self._misses += 1
-                return result
             except Exception as err:
-                new_entry = {"args": copy.deepcopy(normalized_args)}
-                if normalized_kwargs:
-                    new_entry["kwargs"] = copy.deepcopy(normalized_kwargs)
-                new_entry["error"] = {"message": str(err), "name": type(err).__name__}
-                self._entries[key].append(new_entry)
-                self._recorded += 1
-                self._misses += 1
+                self._settle(key, new_entry, {"error": {"message": str(err), "name": type(err).__name__}})
+                raise
+            except BaseException:  # KeyboardInterrupt and friends are not outcomes
+                self._settle(key, new_entry, None)
                 raise
 
+            try:
+                stored = json.loads(_to_json(result))
+            except (TypeError, ValueError, RecursionError) as err:
+                self._settle(key, new_entry, None)
+                raise CassetteError(
+                    'cassette-fn: the result for key "{}" cannot be stored as JSON ({}). '
+                    "Wrap a function that returns plain data, for example "
+                    "response.model_dump().".format(key, err)
+                ) from err
+            self._settle(key, new_entry, {"result": stored})
+            return result
+
         return wrapped
+
+    def _settle(self, key: str, entry: Dict[str, Any], outcome: Optional[Dict[str, Any]]) -> None:
+        """Finish a reserved entry, or remove it if there is no outcome to store."""
+        with self._lock:
+            del self._pending[id(entry)]
+            self._misses += 1
+            if outcome is None:
+                self._entries[key] = [e for e in self._entries[key] if e is not entry]
+            else:
+                entry.update(outcome)
+                self._recorded += 1
+
+    def _settled_entries(self) -> Dict[str, List[Dict[str, Any]]]:
+        """The cassette without calls that are still running."""
+        with self._lock:
+            settled = {
+                key: [e for e in entry_list if id(e) not in self._pending]
+                for key, entry_list in self._entries.items()
+            }
+        return {key: entry_list for key, entry_list in settled.items() if entry_list}
 
     def save(self) -> None:
         """Write the cassette to disk. No-op in 'replay' and 'off' mode."""
         if self._resolved_mode in ("replay", "off"):
             return
+        data = {"version": 1, "name": self._name, "entries": self._settled_entries()}
+        text = _to_json(data, indent=2)
         parent = os.path.dirname(self._cassette_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        data = {"version": 1, "name": self._name, "entries": self._entries}
-        with open(self._cassette_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        _write_atomic(self._cassette_path, text)
 
     def stats(self) -> Stats:
         return Stats(hits=self._hits, misses=self._misses, recorded=self._recorded, mode=self._resolved_mode)
 
     def keys(self) -> List[str]:
+        if self._resolved_mode == "record":
+            return list(self._settled_entries())
         return list(self._entries.keys())
 
 

@@ -100,13 +100,16 @@ Wraps any `async` function. Each call:
    `{ args: normalizedArgs, error: { message, name } }`) to the ordered list under
    `key`, then returns (or rethrows) the real outcome. The stored `args` is always
    the normalized value, never the raw one, so whatever `normalize` strips or
-   rewrites never touches disk.
+   rewrites never touches disk. Calls are stored in the order they were started, so
+   identical calls that overlap (`Promise.all`) replay in the order you made them.
 4. In `'off'` mode: calls `fn(...args)` directly, no key is computed, nothing is
    recorded.
 
 ### `tape.save() -> Promise<void>`
 
-Writes the cassette to disk, creating `dir` recursively if needed. No-op in `'replay'`
+Writes the cassette to disk, creating `dir` recursively if needed. The file is replaced
+atomically, so a crash or a second `save()` cannot leave a half-written cassette. Calls
+still in flight are left out; await them first. No-op in `'replay'`
 and `'off'` mode.
 
 ### `tape.stats() -> { hits, misses, recorded, mode }`
@@ -156,6 +159,14 @@ replay.
 
 Limits, honestly:
 
+- A cassette is JSON, so a replayed result is what `JSON.parse(JSON.stringify(result))`
+  gives you: a `Date` comes back as a string, a `Map` as `{}`, and methods are gone. A
+  result JSON cannot represent at all (a `BigInt`, a circular object) rejects the call
+  with an error in record mode instead of being recorded. The same applies to arguments:
+  functions and `AbortSignal`s are not part of the key.
+- A replayed error has only the original `message` and `name`. Other fields, such as
+  `status` or `code`, are not stored, and `instanceof` checks against an SDK's own error
+  classes will fail.
 - The replay match key is the full argument list (after `normalize`). Two calls that
   differ only in a field you did not strip via `normalize` will not match, and you'll
   get a new recording (`'record'`/`'auto'`) or a miss (`'replay'`).

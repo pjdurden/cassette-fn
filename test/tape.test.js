@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, statSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -387,5 +387,97 @@ test('keys() reflects the current in-memory cassette', async () => {
     await wrapped(1);
     await wrapped(2);
     assert.equal(t.keys().length, 2);
+  });
+});
+
+test('overlapping identical calls replay in call order, not completion order', async () => {
+  await withTmpDir(async (dir) => {
+    const delays = [30, 1, 15];
+    let n = 0;
+    const rec = tape({ dir, name: 'overlap', mode: 'record' });
+    const wrapped = rec.wrap(async () => {
+      const i = n++;
+      await new Promise((resolve) => setTimeout(resolve, delays[i]));
+      return i;
+    });
+    assert.deepEqual(await Promise.all([wrapped('q'), wrapped('q'), wrapped('q')]), [0, 1, 2]);
+    await rec.save();
+
+    const replayed = tape({ dir, name: 'overlap', mode: 'replay' }).wrap(async () => -1);
+    assert.deepEqual([await replayed('q'), await replayed('q'), await replayed('q')], [0, 1, 2]);
+  });
+});
+
+test('save() leaves out calls that are still in flight', async () => {
+  await withTmpDir(async (dir) => {
+    let release;
+    const t = tape({ dir, name: 'inflight', mode: 'record' });
+    const wrapped = t.wrap((x) => (x === 'slow' ? new Promise((r) => (release = r)) : Promise.resolve(x)));
+    await wrapped('fast');
+    const slow = wrapped('slow');
+    await t.save();
+    const saved = JSON.parse(readFileSync(join(dir, 'inflight.json'), 'utf8'));
+    assert.deepEqual(Object.values(saved.entries), [[{ args: ['fast'], result: 'fast' }]]);
+    release('done');
+    await slow;
+    assert.equal(t.keys().length, 2);
+  });
+});
+
+test('arguments and results holding functions or AbortSignals are recorded, not turned into errors', async () => {
+  await withTmpDir(async (dir) => {
+    const opts = { signal: new AbortController().signal, onToken() {} };
+    const t = tape({ dir, name: 'live', mode: 'record' });
+    const result = await t.wrap(async () => ({ text: 'hi', json() {} }))('p', opts);
+    assert.equal(typeof result.json, 'function');
+    await t.save();
+    const replayed = tape({ dir, name: 'live', mode: 'replay' }).wrap(async () => null);
+    assert.deepEqual(await replayed('p', opts), { text: 'hi' });
+  });
+});
+
+test('the stored args match the key even when fn mutates its arguments', async () => {
+  await withTmpDir(async (dir) => {
+    const t = tape({ dir, name: 'mutate', mode: 'record' });
+    await t.wrap(async (messages) => messages.push('added'))(['first']);
+    await t.save();
+    const saved = JSON.parse(readFileSync(join(dir, 'mutate.json'), 'utf8'));
+    assert.deepEqual(Object.values(saved.entries)[0][0].args, [['first']]);
+  });
+});
+
+test('thrown values that are not Errors are rethrown as is and recorded', async () => {
+  for (const thrown of [null, undefined, 'plain string', 42]) {
+    await withTmpDir(async (dir) => {
+      const t = tape({ dir, name: 'nonerror', mode: 'record' });
+      const outcome = await t.wrap(async () => { throw thrown; })().then(() => 'resolved', (e) => ({ e }));
+      assert.deepEqual(outcome, { e: thrown });
+      await t.save();
+      const replayed = tape({ dir, name: 'nonerror', mode: 'replay' }).wrap(async () => 1);
+      await assert.rejects(replayed(), { name: 'Error', message: String(thrown) });
+    });
+  }
+});
+
+test('a result JSON cannot hold rejects clearly and does not poison the cassette', async () => {
+  await withTmpDir(async (dir) => {
+    const t = tape({ dir, name: 'bigint', mode: 'record' });
+    const wrapped = t.wrap(async (x) => x === 'big' ? 1n : x);
+    await assert.rejects(wrapped('big'), /cannot be stored as JSON/);
+    await wrapped('ok');
+    await t.save();
+    assert.deepEqual(t.stats(), { hits: 0, misses: 2, recorded: 1, mode: 'record' });
+  });
+});
+
+test('re-saving keeps file permissions and leaves no temp files', async () => {
+  await withTmpDir(async (dir) => {
+    const path = join(dir, 'perm.json');
+    writeFileSync(path, '{}', { mode: 0o600 });
+    const t = tape({ dir, name: 'perm', mode: 'record' });
+    await t.wrap(async () => 1)();
+    await Promise.all([t.save(), t.save(), t.save()]);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(dir), ['perm.json']);
   });
 });

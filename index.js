@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 const VALID_MODES = new Set(['auto', 'record', 'replay', 'off']);
@@ -29,11 +29,64 @@ function identity(args) {
 
 /**
  * Compute the cassette lookup key for a call.
- * @param {any} normalizedArgs
- * @returns {string} first 16 hex chars of the sha256 of JSON.stringify(normalizedArgs)
+ * @param {string} serializedArgs - JSON.stringify(normalizedArgs)
+ * @returns {string} first 16 hex chars of the sha256 of serializedArgs
  */
-function computeKey(normalizedArgs) {
-  return createHash('sha256').update(JSON.stringify(normalizedArgs)).digest('hex').slice(0, 16);
+function computeKey(serializedArgs) {
+  return createHash('sha256').update(serializedArgs).digest('hex').slice(0, 16);
+}
+
+/**
+ * Snapshot a value exactly as it will come back from the cassette file. Unlike
+ * structuredClone this does not choke on the functions, AbortSignals and class
+ * instances that show up in real SDK calls; JSON drops or flattens them.
+ * @param {any} value
+ * @returns {any}
+ */
+function jsonSnapshot(value) {
+  const serialized = JSON.stringify(value);
+  return serialized === undefined ? undefined : JSON.parse(serialized);
+}
+
+/**
+ * Describe a thrown value. Anything can be thrown in JavaScript, not only Errors.
+ * @param {any} err
+ * @returns {{message: string, name: string}}
+ */
+function describeError(err) {
+  let message;
+  try {
+    message = typeof err?.message === 'string' ? err.message : String(err);
+  } catch {
+    message = 'unknown error';
+  }
+  return { message, name: typeof err?.name === 'string' ? err.name : 'Error' };
+}
+
+/**
+ * Write via a temp file and rename, so an interrupted or concurrent save can never
+ * leave a half-written cassette for the next 'auto' run to trip over.
+ * @param {string} path
+ * @param {string} text
+ */
+async function writeFileAtomic(path, text) {
+  let target = path;
+  let fileMode;
+  try {
+    target = await realpath(path); // write through a symlink instead of replacing it
+    fileMode = (await stat(target)).mode & 0o777;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, text, { encoding: 'utf8', mode: fileMode ?? 0o666 });
+    if (fileMode !== undefined) await chmod(tmp, fileMode);
+    await rename(tmp, target);
+  } catch (err) {
+    await rm(tmp, { force: true });
+    throw err;
+  }
 }
 
 /**
@@ -120,6 +173,11 @@ export function tape(options = {}) {
   /** @type {Map<string, number>} */
   const replayCursor = new Map();
 
+  // Recorded calls still in flight. Each call reserves its slot when it starts, so
+  // overlapping identical calls replay in call order, not in completion order.
+  /** @type {Set<object>} */
+  const pending = new Set();
+
   let hits = 0;
   let misses = 0;
   let recorded = 0;
@@ -136,7 +194,8 @@ export function tape(options = {}) {
       }
 
       const normalizedArgs = normalize(args);
-      const key = computeKey(normalizedArgs);
+      const serializedArgs = JSON.stringify(normalizedArgs);
+      const key = computeKey(serializedArgs);
 
       if (resolvedMode === 'replay') {
         const list = entries[key];
@@ -162,19 +221,52 @@ export function tape(options = {}) {
 
       // resolvedMode === 'record'
       if (!entries[key]) entries[key] = [];
+      const list = entries[key];
+      // Snapshot the args before calling fn: fn may mutate them, and the entry must
+      // match the key it is filed under.
+      const entry = { args: JSON.parse(serializedArgs) };
+      list.push(entry);
+      pending.add(entry);
+
+      let result;
       try {
-        const result = await fn(...args);
-        entries[key].push({ args: deepClone(normalizedArgs), result: deepClone(result) });
-        recorded += 1;
-        misses += 1;
-        return result;
+        result = await fn(...args);
       } catch (err) {
-        entries[key].push({ args: deepClone(normalizedArgs), error: { message: err.message, name: err.name } });
+        entry.error = describeError(err);
+        pending.delete(entry);
         recorded += 1;
         misses += 1;
         throw err;
       }
+
+      try {
+        entry.result = jsonSnapshot(result);
+      } catch (err) {
+        list.splice(list.indexOf(entry), 1);
+        pending.delete(entry);
+        misses += 1;
+        throw new Error(
+          `cassette-fn: the result for key "${key}" cannot be stored as JSON (${err.message})`
+        );
+      }
+      pending.delete(entry);
+      recorded += 1;
+      misses += 1;
+      return result;
     };
+  }
+
+  /**
+   * The cassette without calls that are still in flight.
+   * @returns {Record<string, object[]>}
+   */
+  function settledEntries() {
+    const settled = {};
+    for (const [key, list] of Object.entries(entries)) {
+      const done = list.filter((entry) => !pending.has(entry));
+      if (done.length > 0) settled[key] = done;
+    }
+    return settled;
   }
 
   /**
@@ -185,9 +277,9 @@ export function tape(options = {}) {
     if (resolvedMode === 'replay' || resolvedMode === 'off') {
       return;
     }
+    const text = JSON.stringify({ version: 1, name, entries: settledEntries() }, null, 2);
     await mkdir(dirname(cassettePath), { recursive: true });
-    const data = { version: 1, name, entries };
-    await writeFile(cassettePath, JSON.stringify(data, null, 2), 'utf8');
+    await writeFileAtomic(cassettePath, text);
   }
 
   /**
@@ -201,7 +293,7 @@ export function tape(options = {}) {
    * @returns {string[]}
    */
   function keys() {
-    return Object.keys(entries);
+    return Object.keys(resolvedMode === 'record' ? settledEntries() : entries);
   }
 
   return { wrap, save, stats, keys };
