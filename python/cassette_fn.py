@@ -15,6 +15,7 @@ import copy
 import hashlib
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -266,8 +267,19 @@ class Tape:
         if parent:
             os.makedirs(parent, exist_ok=True)
         data = {"version": 1, "name": self._name, "entries": self._entries}
-        with open(self._cassette_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        content = json.dumps(data, indent=2, ensure_ascii=False)
+        # Close the sibling file before replacing the cassette, including on Windows.
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=parent or ".", delete=False)
+        try:
+            with tmp:
+                tmp.write(content)
+            os.replace(tmp.name, self._cassette_path)
+        except BaseException:
+            try:
+                os.unlink(tmp.name)
+            except FileNotFoundError:
+                pass
+            raise
 
     def stats(self) -> Stats:
         return Stats(hits=self._hits, misses=self._misses, recorded=self._recorded, mode=self._resolved_mode)

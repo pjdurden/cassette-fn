@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from cassette_fn import CassetteError, tape
 
@@ -19,6 +20,42 @@ class CassetteFnTestCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_unserializable_result_does_not_break_auto_replay(self) -> None:
+        recording = tape(dir=self.tmp_dir, name="keep", mode="record")
+        recording.wrap(lambda: "saved")()
+        recording.save()
+
+        replacement = tape(dir=self.tmp_dir, name="keep", mode="record")
+        replacement.wrap(lambda: object())()
+        with self.assertRaises(TypeError):
+            replacement.save()
+
+        replay = tape(dir=self.tmp_dir, name="keep", mode="auto")
+        self.assertEqual(replay.wrap(lambda: "live")(), "saved")
+        self.assertEqual(os.listdir(self.tmp_dir), ["keep.json"])
+
+    def test_failed_first_save_leaves_auto_in_record_mode(self) -> None:
+        recording = tape(dir=self.tmp_dir, mode="record")
+        recording.wrap(lambda: object())()
+        with self.assertRaises(TypeError):
+            recording.save()
+        self.assertEqual(tape(dir=self.tmp_dir, mode="auto").stats().mode, "record")
+        self.assertEqual(os.listdir(self.tmp_dir), [])
+
+    def test_failed_replace_cleans_up_temporary_file(self) -> None:
+        recording = tape(dir=self.tmp_dir, mode="record")
+        recording.wrap(lambda: "saved")()
+        recording.save()
+        recording.wrap(lambda: "new")()
+        with patch("cassette_fn.os.replace", side_effect=PermissionError("busy")):
+            with self.assertRaises(PermissionError):
+                recording.save()
+        self.assertEqual(os.listdir(self.tmp_dir), ["default.json"])
+        replay = tape(dir=self.tmp_dir, mode="auto")
+        wrapped = replay.wrap(lambda: "live")
+        self.assertEqual(wrapped(), "saved")
+        self.assertEqual(wrapped(), "saved")
 
     # 1. record mode: calls through, save() writes the documented cassette format
     def test_record_mode_writes_documented_format(self) -> None:
