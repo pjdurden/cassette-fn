@@ -137,7 +137,9 @@ since essentially every real LLM SDK call is keyword-based. Each call:
 
 ### `Tape.save() -> None`
 
-Writes the cassette to disk, creating `dir` recursively if needed. No-op in
+Writes the cassette to disk, creating `dir` recursively if needed. The new
+recording replaces the previous file only after serialization and writing
+succeed. A failed first save leaves `"auto"` in record mode. No-op in
 `"replay"` and `"off"` mode.
 
 ### `Tape.stats() -> Stats`
